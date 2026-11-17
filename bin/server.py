@@ -29,7 +29,6 @@ NAME	= 'Distant Reader MCP Server'
 LIBRARY = 'localLibrary'
 TXT	    = 'txt'
 MODEL   = 'locusai/multi-qa-minilm-l6-cos-v1'
-MAXIMUM = 2048
 HTML    = 'reader-results.htm'
 INSTRUCTIONS = '''Use this server to interact with Distant Reader study carrels (think "data sets"), where study carrels are collections of narrative texts that have been indexed and modeled in a number of ways (bibliographically, parts-of-speech, named entities, keywords, ngrams, etc.) This server can be used to analzye a single study carrel, compare and contrast study different carrels, and even compare and contrast individual items from different study carrels. In short this server supplements the traditional reading process with distant reading techiques. Intended to be used by students, researchers, and scholars, this server is a tool designed to help with the problem of information overoad. This server was writtten by Eric Lease Morgan <eric_morgan@infomotions.com>'''
 
@@ -124,9 +123,11 @@ def getSentences( carrel:str, query:str ) -> str :
 	carrel   = normalize( carrel )
 	#depth    = len( rdr.concordance(carrel, localLibrary=None, query=query.lower()) )
 
-	DATABASE = 'sentences.db'
-	COLUMNS  = [ 'item', 'idx', 'sentence', 'distance' ]
-	SELECT   = "SELECT title AS 'item', idx, sentence, VEC_DISTANCE_L2(embedding, ?) AS distance FROM sentences ORDER BY distance LIMIT ?"	
+	MAXIMUM   = 1024
+	THRESHOLD = 0.75
+	DATABASE  = 'sentences.db'
+	COLUMNS   = [ 'item', 'idx', 'sentence', 'distance' ]
+	SELECT    = "SELECT title AS 'item', idx, sentence, VEC_DISTANCE_COSINE(embedding, ?) AS distance FROM sentences ORDER BY distance LIMIT ?"	
 	database = connect( rdr.configuration( LIBRARY )/carrel/(rdr.ETC)/DATABASE )
 	database.enable_load_extension( True )
 	load( database )
@@ -146,8 +147,7 @@ def getSentences( carrel:str, query:str ) -> str :
 		distance = record[ 3 ]
 		
 		# short-circuit
-		#if index > MAXIMUM : break
-		if distance > 1 : break
+		if distance > THRESHOLD : break
 		
 		# update
 		sentences.append( [ title, idx, sentence, distance ] )

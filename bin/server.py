@@ -112,7 +112,7 @@ def save_HTML( content: str ) -> str:
 @server.tool()
 def getSentences( carrel:str, query:str ) -> str :
 	"""
-		Output all sentences from the given carrel which contains or are semantically simlar to the given word . The resulting sentences are useful for sentences level analysis across the entire carrel.
+		Output all sentences from the given carrel which contain or are semantically simlar to the given word(s). The resulting sentences are useful for sentences level analysis across the entire carrel.
 		Args:
 			carrel (str): The name of a carrel.
 			query (str): An individual word or phase
@@ -123,11 +123,11 @@ def getSentences( carrel:str, query:str ) -> str :
 	carrel   = normalize( carrel )
 	#depth    = len( rdr.concordance(carrel, localLibrary=None, query=query.lower()) )
 
-	MAXIMUM   = 1024
-	THRESHOLD = 0.75
+	MAXIMUM   = 512
+	THRESHOLD = 1.0
 	DATABASE  = 'sentences.db'
-	COLUMNS   = [ 'item', 'idx', 'sentence', 'distance' ]
-	SELECT    = "SELECT title AS 'item', idx, sentence, VEC_DISTANCE_COSINE(embedding, ?) AS distance FROM sentences ORDER BY distance LIMIT ?"	
+	COLUMNS   = [ 'items', 'indexes', 'sentences', 'distances' ]
+	SELECT    = "SELECT  s.title, s.idx, s.sentence, e.distance FROM (SELECT  sentence_id, distance FROM embeddings WHERE embedding MATCH ? ORDER BY distance LIMIT ?) e JOIN    sentences s ON s.id = e.sentence_id ORDER BY e.distance"	
 	database = connect( rdr.configuration( LIBRARY )/carrel/(rdr.ETC)/DATABASE )
 	database.enable_load_extension( True )
 	load( database )

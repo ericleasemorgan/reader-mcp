@@ -111,50 +111,125 @@ def save_HTML( content: str ) -> str:
 
 @server.tool()
 def getSentences( carrel:str, query:str ) -> str :
-	"""
-		Output all sentences from the given carrel which contain or are semantically simlar to the given word(s). The resulting sentences are useful for sentences level analysis across the entire carrel.
-		Args:
-			carrel (str): The name of a carrel.
-			query (str): An individual word or phase
-		Returns:
-			str: a new-line delimited list of sentences
-	"""
+    """
+        Output all sentences from the given carrel which contain or are semantically simlar to the given word(s). The resulting sentences are useful for sentences level analysis across the entire carrel.
+        Args:
+            carrel (str): The name of a carrel.
+            query (str): An individual word or phase
+        Returns:
+            str: a new-line delimited list of sentences
+     """
 
-	carrel   = normalize( carrel )
-	#depth    = len( rdr.concordance(carrel, localLibrary=None, query=query.lower()) )
+    # configure
+    MODEL           = 'locusai/multi-qa-minilm-l6-cos-v1'
+    LIBRARY         = 'localLibrary'
+    SELECTFULLTEXT  = "SELECT  s.id, s.title, s.idx, s.sentence FROM indx JOIN sentences s ON s.id = indx.rowid WHERE indx MATCH ? ORDER BY rank LIMIT ?"
+    SELECTSEMANTICS = "SELECT  s.id, s.title, s.idx, s.sentence, e.distance FROM (SELECT  sentence_id, distance FROM embeddings WHERE embedding MATCH ? ORDER BY distance LIMIT ?) e JOIN    sentences s ON s.id = e.sentence_id ORDER BY e.distance"
+    DATABASE       = 'sentences.db'
+    LIMIT          = 512
+    RECALL         = 256
+    K_RRF          = 60
+    RELATIVE_DROP  = 0.20
+    COLUMNS        = [ 'items', 'indexes', 'sentences', 'distances' ]
 
-	MAXIMUM   = 512
-	THRESHOLD = 1.0
-	DATABASE  = 'sentences.db'
-	COLUMNS   = [ 'items', 'indexes', 'sentences', 'distances' ]
-	SELECT    = "SELECT  s.title, s.idx, s.sentence, e.distance FROM (SELECT  sentence_id, distance FROM embeddings WHERE embedding MATCH ? ORDER BY distance LIMIT ?) e JOIN    sentences s ON s.id = e.sentence_id ORDER BY e.distance"	
-	database = connect( rdr.configuration( LIBRARY )/carrel/(rdr.ETC)/DATABASE )
-	database.enable_load_extension( True )
-	load( database )
+    # initializ\
+    database = rdr.configuration( LIBRARY ) / carrel / rdr.ETC / DATABASE
 
-	# vectorize query and search; get a set of matching records
-	query   = embed( model=MODEL, input=query ).model_dump( mode='json' )[ 'embeddings' ][ 0 ]
-	records = database.execute( SELECT, [ serialize( query ), MAXIMUM ] ).fetchall()
+    # connect and load the vec0 extension
+    connection = connect( database )
+    connection.enable_load_extension( True )
+    load( connection )
 
-	# process each record; create a list of sentences
-	sentences = []
-	for index, record in enumerate( records ) :
-	
-		# parse
-		title	 = record[ 0 ]
-		idx	     = record[ 1 ]
-		sentence = record[ 2 ]
-		distance = record[ 3 ]
-		
-		# short-circuit
-		if distance > THRESHOLD : break
-		
-		# update
-		sentences.append( [ title, idx, sentence, distance ] )
-	
-	# create a dataframe of the sentences and sort by title
-	sentences = DataFrame( sentences, columns=COLUMNS )
-	return( sentences.to_json( orient='index' ) )
+    # full text search
+    try :
+        fts_results = connection.execute( SELECTFULLTEXT, [ query, RECALL ] ).fetchall()
+    except Exception as e:
+        #stderr.write( f"  FTS5 search failed: {e}\n" )
+        fts_results = []
+
+    # vectorize the query
+    #try :
+    query = embed( model=MODEL, input=query ).model_dump( mode='json' )[ 'embeddings' ][ 0 ]
+    query = pack( "%sf" % len( query ), *query )
+    #except Exception as e :
+    
+        # exit( f"Error generating embedding: {e}" )
+        #continue
+
+    # semantic search
+    knn_results = connection.execute( SELECTSEMANTICS, [ query, RECALL ] ).fetchall()
+
+    # close
+    connection.close()
+
+    # create a list of all the sentences
+    sentences = {}
+    for row in knn_results:
+        sid, title, idx, sentence, distance = row
+        sentences[ sid ] = ( title, idx, sentence )
+
+    for row in fts_results:
+        sid, title, idx, sentence = row
+        if sid not in sentences: sentences[ sid ] = ( title, idx, sentence )
+
+    # accumulate RRF scores
+    rrf_scores = {}
+
+    for rank, row in enumerate( knn_results, 1 ):
+        sid = row[ 0 ]
+        rrf_scores[ sid ] = rrf_scores.get( sid, 0.0 ) + 1.0 / ( K_RRF + rank )
+
+    for rank, row in enumerate( fts_results,1 ):
+        sid = row[ 0 ]
+        rrf_scores[ sid ] = rrf_scores.get( sid, 0.0 ) + 1.0 / ( K_RRF + rank )
+
+    # determine which result sources contributed each ID
+    knn_ids = set( row[ 0 ] for row in knn_results )
+    fts_ids = set( row[ 0 ] for row in fts_results )
+
+    # =============================================
+    # Sort by fused score (descending), apply hard
+    # limit, then apply relative elbow detection to
+    # truncate at the point where scores drop off
+    # by more than RELATIVE_DROP from the previous
+    # result's score.
+    # =============================================
+    sorted_fused = sorted( rrf_scores.items(), key=lambda x: -x[ 1 ] )[ :LIMIT ]
+
+    fused = []
+    for i, ( sid, score ) in enumerate( sorted_fused ):
+        if i == 0 : fused.append( ( sid, score ) )
+        else:
+            prev_score = sorted_fused[ i - 1 ][ 1 ]
+            score_gap = prev_score - score
+
+            # calculate relative drop as a fraction of the previous score
+            if prev_score > 0 : relative_drop = score_gap / prev_score
+            else              : relative_drop = 0
+
+            if relative_drop > RELATIVE_DROP : break
+
+            fused.append( ( sid, score ) )
+
+    # =============================================
+    # PART 4: Display results
+    # =============================================
+
+    if not fused: return( "No results found." )
+    else:
+    
+        items = []
+        for rank, ( sid, score ) in enumerate( fused, 1 ):
+        
+            title, idx, sentence = sentences[ sid ]
+            items.append( [ title, idx, sentence, score ] )
+            
+        items = DataFrame( items, columns=COLUMNS )
+        #items = items.sort_values( [ 'titles', 'idx' ] )
+
+        # create a dataframe of the sentences and sort by title
+        #sentences = DataFrame( sentences, columns=COLUMNS )
+        return( items.to_json( orient='index' ) )
 
 @server.prompt()
 def p_getSentences( carrel:str, query:str ) :
@@ -905,4 +980,5 @@ if __name__ == "__main__" :
 
 	#server.run( transport="streamable-http" )
 	server.run( transport="stdio" )
+	#print( getSentences( 'homer', 'hector' ) )
 
